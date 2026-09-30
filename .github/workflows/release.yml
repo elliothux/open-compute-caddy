@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Release tag, for example v2.11.4-open-compute.2
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BUILDER_IMAGE: golang:1.26.4-bookworm@sha256:b305420a68d0f229d91eb3b3ed9e519fcf2cf5461da4bef997bf927e8c0bfd2b
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test the custom module
+        run: >-
+          docker run --rm
+          --volume "$PWD:/src"
+          --workdir /src
+          "$BUILDER_IMAGE"
+          sh -ceu 'GOTOOLCHAIN=local go test ./...'
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            goos: darwin
+            goarch: arm64
+          - target: darwin-x64
+            goos: darwin
+            goarch: amd64
+          - target: linux-arm64
+            goos: linux
+            goarch: arm64
+          - target: linux-x64
+            goos: linux
+            goarch: amd64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build ${{ matrix.target }}
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          docker run --rm \
+            --env CGO_ENABLED=0 \
+            --env GOOS \
+            --env GOARCH \
+            --env TARGET \
+            --volume "$PWD:/src" \
+            --workdir /src \
+            "$BUILDER_IMAGE" \
+            sh -ceu 'GOTOOLCHAIN=local go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "/src/dist/caddy-$TARGET" .'
+          test -x "dist/caddy-$TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: caddy-${{ matrix.target }}
+          path: dist/caddy-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: caddy-*
+          path: dist
+          merge-multiple: true
+      - name: Validate and package release assets
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-open-compute\.[0-9]+$ ]]
+          test "$(find dist -maxdepth 1 -type f -name 'caddy-*' | wc -l)" -eq 4
+          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            test -f "dist/caddy-$target"
+            gzip -9n -c "dist/caddy-$target" > "dist/caddy-$target.gz"
+          done
+          (
+            cd dist
+            sha256sum caddy-darwin-arm64 caddy-darwin-x64 caddy-linux-arm64 caddy-linux-x64 > SHA256SUMS
+            sha256sum caddy-darwin-arm64.gz caddy-darwin-x64.gz caddy-linux-arm64.gz caddy-linux-x64.gz >> SHA256SUMS
+          )
+      - name: Publish immutable release inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: >-
+          gh release create "$RELEASE"
+          dist/caddy-darwin-arm64.gz
+          dist/caddy-darwin-x64.gz
+          dist/caddy-linux-arm64.gz
+          dist/caddy-linux-x64.gz
+          dist/SHA256SUMS
+          --target "$GITHUB_SHA"
+          --title "$RELEASE"
+          --notes "Four-platform open-compute Caddy build from $GITHUB_SHA."
