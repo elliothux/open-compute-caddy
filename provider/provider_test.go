@@ -5,8 +5,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
-	"net"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -15,12 +13,7 @@ import (
 )
 
 func TestAppendAndDeleteTXT(t *testing.T) {
-	socket := testSocket(t)
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = listener.Close() })
+	socket, listener := listenTestSocket(t)
 	requests := make(chan request, 4)
 	go func() {
 		deletedOnce := false
@@ -119,12 +112,7 @@ func TestAppendRejectsInvalidTXTBeforeConnecting(t *testing.T) {
 }
 
 func TestAppendCleansUpAfterContextCancellation(t *testing.T) {
-	socket := testSocket(t)
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
+	socket, listener := listenTestSocket(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	requests := make(chan request, 4)
@@ -161,7 +149,7 @@ func TestAppendCleansUpAfterContextCancellation(t *testing.T) {
 			_ = conn.Close()
 		}
 	}()
-	_, err = (&Provider{Socket: socket}).AppendRecords(ctx, "example.com.", []libdns.Record{
+	_, err := (&Provider{Socket: socket}).AppendRecords(ctx, "example.com.", []libdns.Record{
 		libdns.TXT{Name: "_acme-challenge", Text: "first-token"},
 		libdns.TXT{Name: "_acme-challenge", Text: "second-token"},
 	})
@@ -183,12 +171,7 @@ func TestAppendCleansUpAfterContextCancellation(t *testing.T) {
 }
 
 func TestExchangeStopsOnContextCancellation(t *testing.T) {
-	socket := testSocket(t)
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
+	socket, listener := listenTestSocket(t)
 	received := make(chan struct{})
 	go func() {
 		conn, err := listener.Accept()
@@ -227,14 +210,4 @@ func TestExchangeStopsOnContextCancellation(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancelled exchange did not stop promptly")
 	}
-}
-
-func testSocket(t *testing.T) string {
-	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "oc-caddy-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return filepath.Join(dir, "provider.sock")
 }

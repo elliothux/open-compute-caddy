@@ -8,8 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -39,10 +37,7 @@ func (Provider) CaddyModule() caddy.ModuleInfo {
 
 // Provision validates the private provider socket path.
 func (p *Provider) Provision(caddy.Context) error {
-	if !filepath.IsAbs(p.Socket) || strings.ContainsRune(p.Socket, '\x00') {
-		return errors.New("open-compute challenge socket path is invalid")
-	}
-	return nil
+	return validateSocket(p.Socket)
 }
 
 // UnmarshalCaddyfile accepts `opencompute <absolute-socket-path>`.
@@ -78,8 +73,7 @@ func (p *Provider) exchange(ctx context.Context, input request) (response, error
 	if err != nil || len(body) == 0 || len(body) > maxMessage {
 		return result, errUnavailable
 	}
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "unix", p.Socket)
+	conn, err := dialSocket(ctx, p.Socket)
 	if err != nil {
 		return result, errUnavailable
 	}
