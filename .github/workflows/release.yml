@@ -45,6 +45,9 @@ jobs:
           - target: linux-x64
             goos: linux
             goarch: amd64
+          - target: windows-x64
+            goos: windows
+            goarch: amd64
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -65,7 +68,7 @@ jobs:
             --workdir /src \
             "$BUILDER_IMAGE" \
             sh -ceu 'GOTOOLCHAIN=local go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "/src/dist/caddy-$TARGET" .'
-          test -x "dist/caddy-$TARGET"
+          test -f "dist/caddy-$TARGET"
       - uses: actions/upload-artifact@v7
         with:
           name: caddy-${{ matrix.target }}
@@ -91,15 +94,15 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-open-compute\.[0-9]+$ ]]
-          test "$(find dist -maxdepth 1 -type f -name 'caddy-*' | wc -l)" -eq 4
-          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+          test "$(find dist -maxdepth 1 -type f -name 'caddy-*' | wc -l)" -eq 5
+          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64 windows-x64; do
             test -f "dist/caddy-$target"
             gzip -9n -c "dist/caddy-$target" > "dist/caddy-$target.gz"
           done
           (
             cd dist
-            sha256sum caddy-darwin-arm64 caddy-darwin-x64 caddy-linux-arm64 caddy-linux-x64 > SHA256SUMS
-            sha256sum caddy-darwin-arm64.gz caddy-darwin-x64.gz caddy-linux-arm64.gz caddy-linux-x64.gz >> SHA256SUMS
+            sha256sum caddy-darwin-arm64 caddy-darwin-x64 caddy-linux-arm64 caddy-linux-x64 caddy-windows-x64 > SHA256SUMS
+            sha256sum caddy-darwin-arm64.gz caddy-darwin-x64.gz caddy-linux-arm64.gz caddy-linux-x64.gz caddy-windows-x64.gz >> SHA256SUMS
           )
       - name: Publish immutable release inputs
         env:
@@ -111,7 +114,8 @@ jobs:
           dist/caddy-darwin-x64.gz
           dist/caddy-linux-arm64.gz
           dist/caddy-linux-x64.gz
+          dist/caddy-windows-x64.gz
           dist/SHA256SUMS
           --target "$GITHUB_SHA"
           --title "$RELEASE"
-          --notes "Four-platform open-compute Caddy build from $GITHUB_SHA."
+          --notes "Five-platform open-compute Caddy build from $GITHUB_SHA."

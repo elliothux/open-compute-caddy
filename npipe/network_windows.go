@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	pipeBufferSize     = 64 * 1024
-	defaultDialTimeout = 2 * time.Second
+	pipeBufferSize       = 64 * 1024
+	defaultDialTimeout   = 2 * time.Second
+	pipeCloseWaitTimeout = 5 * time.Second
 )
 
 func init() {
@@ -47,33 +48,55 @@ func DialContext(ctx context.Context, path string) (net.Conn, error) {
 	return winio.DialPipeContext(ctx, path)
 }
 
-type acceptResult struct {
-	conn net.Conn
-	err  error
-}
-
 // sharedPipeListener allows Caddy config reloads to overlap on the same pipe path
 // while keeping a single exclusive winio pipe listener open underneath.
 type sharedPipeListener struct {
-	key    string
-	ln     net.Listener
-	conns  chan acceptResult
-	closed chan struct{}
-	refs   int
+	key         string
+	ln          net.Listener
+	conns       chan net.Conn
+	closed      chan struct{}
+	closeDone   chan struct{}
+	closeLnOnce sync.Once
+	refs        int
+	closing     bool
+	errMu       sync.Mutex
+	termErr     error
+}
+
+func (s *sharedPipeListener) closeUnderlying() {
+	s.closeLnOnce.Do(func() {
+		defer close(s.closeDone)
+		_ = s.ln.Close()
+	})
+}
+
+func (s *sharedPipeListener) terminalErr() error {
+	s.errMu.Lock()
+	err := s.termErr
+	s.errMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return net.ErrClosed
 }
 
 func (s *sharedPipeListener) pump() {
+	defer close(s.conns)
 	for {
 		conn, err := s.ln.Accept()
-		select {
-		case s.conns <- acceptResult{conn: conn, err: err}:
-		case <-s.closed:
-			if conn != nil {
-				_ = conn.Close()
-			}
+		if err != nil {
+			s.errMu.Lock()
+			s.termErr = err
+			s.errMu.Unlock()
+			markClosing(s)
+			s.closeUnderlying()
+			removeFromPool(s)
 			return
 		}
-		if err != nil {
+		select {
+		case s.conns <- conn:
+		case <-s.closed:
+			_ = conn.Close()
 			return
 		}
 	}
@@ -89,8 +112,11 @@ func (v *virtualPipeListener) Accept() (net.Conn, error) {
 	select {
 	case <-v.closed:
 		return nil, net.ErrClosed
-	case res := <-v.shared.conns:
-		return res.conn, res.err
+	case conn, ok := <-v.shared.conns:
+		if !ok {
+			return nil, v.shared.terminalErr()
+		}
+		return conn, nil
 	}
 }
 
@@ -117,38 +143,81 @@ func AcquireListener(path string) (net.Listener, error) {
 		return nil, err
 	}
 	key := strings.ToLower(path)
+	deadline := time.Now().Add(pipeCloseWaitTimeout)
 
-	pipePoolMu.Lock()
-	defer pipePoolMu.Unlock()
+	for {
+		pipePoolMu.Lock()
+		if shared, ok := pipePool[key]; ok {
+			if !shared.closing {
+				shared.refs++
+				pipePoolMu.Unlock()
+				return &virtualPipeListener{shared: shared, closed: make(chan struct{})}, nil
+			}
+			select {
+			case <-shared.closeDone:
+				if pipePool[key] == shared {
+					delete(pipePool, key)
+				}
+			default:
+				waitCh := shared.closeDone
+				pipePoolMu.Unlock()
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					return nil, fmt.Errorf("timed out waiting for closing named pipe listener %q", path)
+				}
+				timer := time.NewTimer(remaining)
+				select {
+				case <-waitCh:
+					timer.Stop()
+					continue
+				case <-timer.C:
+					return nil, fmt.Errorf("timed out waiting for closing named pipe listener %q", path)
+				}
+			}
+		}
 
-	if shared, ok := pipePool[key]; ok {
-		shared.refs++
+		sddl, err := CurrentUserSDDL()
+		if err != nil {
+			pipePoolMu.Unlock()
+			return nil, err
+		}
+		ln, err := winio.ListenPipe(path, &winio.PipeConfig{
+			SecurityDescriptor: sddl,
+			MessageMode:        false,
+			InputBufferSize:    pipeBufferSize,
+			OutputBufferSize:   pipeBufferSize,
+		})
+		if err != nil {
+			pipePoolMu.Unlock()
+			return nil, err
+		}
+		shared := &sharedPipeListener{
+			key:       key,
+			ln:        ln,
+			conns:     make(chan net.Conn),
+			closed:    make(chan struct{}),
+			closeDone: make(chan struct{}),
+			refs:      1,
+		}
+		pipePool[key] = shared
+		pipePoolMu.Unlock()
+		go shared.pump()
 		return &virtualPipeListener{shared: shared, closed: make(chan struct{})}, nil
 	}
+}
 
-	sddl, err := CurrentUserSDDL()
-	if err != nil {
-		return nil, err
+func markClosing(shared *sharedPipeListener) {
+	pipePoolMu.Lock()
+	shared.closing = true
+	pipePoolMu.Unlock()
+}
+
+func removeFromPool(shared *sharedPipeListener) {
+	pipePoolMu.Lock()
+	if pipePool[shared.key] == shared {
+		delete(pipePool, shared.key)
 	}
-	ln, err := winio.ListenPipe(path, &winio.PipeConfig{
-		SecurityDescriptor: sddl,
-		MessageMode:        false,
-		InputBufferSize:    pipeBufferSize,
-		OutputBufferSize:   pipeBufferSize,
-	})
-	if err != nil {
-		return nil, err
-	}
-	shared := &sharedPipeListener{
-		key:    key,
-		ln:     ln,
-		conns:  make(chan acceptResult),
-		closed: make(chan struct{}),
-		refs:   1,
-	}
-	pipePool[key] = shared
-	go shared.pump()
-	return &virtualPipeListener{shared: shared, closed: make(chan struct{})}, nil
+	pipePoolMu.Unlock()
 }
 
 func releaseListener(shared *sharedPipeListener) {
@@ -156,13 +225,14 @@ func releaseListener(shared *sharedPipeListener) {
 	shared.refs--
 	shouldClose := shared.refs == 0
 	if shouldClose {
-		delete(pipePool, shared.key)
+		shared.closing = true
 	}
 	pipePoolMu.Unlock()
 
 	if shouldClose {
 		close(shared.closed)
-		_ = shared.ln.Close()
+		shared.closeUnderlying()
+		removeFromPool(shared)
 	}
 }
 
